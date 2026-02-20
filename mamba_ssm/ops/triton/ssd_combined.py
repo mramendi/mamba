@@ -819,7 +819,7 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
     @custom_fwd
     def forward(ctx, zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states=None, seq_idx=None, dt_limit=(0.0, float("inf")), return_final_states=False, activation="silu",
                 rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, headdim=None,
-                ngroups=1, norm_before_gate=True):
+                ngroups=1, norm_before_gate=True, outproj_lora_A=None, outproj_lora_B=None, lora_scaling=1.0):
         assert activation in [None, "silu", "swish"]
         if D.dim() == 1:
             assert headdim is not None
@@ -872,17 +872,35 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
                 out = rearrange(out, "(b s) d -> b s d", b=batch)
             else:
                 out = out01
+        # Save for potential LoRA backward
+        out_before_proj = out if outproj_lora_A is not None else None
+
         ctx.outproj_weight_dtype = outproj_weight.dtype if outproj_weight is not None else None
         if outproj_weight is not None:
             if torch.is_autocast_enabled():
                 dtype = torch.get_autocast_gpu_dtype()
                 out, outproj_weight = out.to(dtype), outproj_weight.to(dtype)
                 outproj_bias = outproj_bias.to(dtype) if outproj_bias is not None else None
+                if outproj_lora_A is not None:
+                    out_before_proj = out_before_proj.to(dtype)
+                    outproj_lora_A = outproj_lora_A.to(dtype)
+                    outproj_lora_B = outproj_lora_B.to(dtype)
             out = F.linear(out, outproj_weight, outproj_bias)
+
+            # Apply LoRA if provided
+            if outproj_lora_A is not None and outproj_lora_B is not None:
+                # LoRA: out += scaling * (B @ A @ x)
+                lora_hidden = F.linear(out_before_proj, outproj_lora_A)  # (batch, seq, rank)
+                lora_out = F.linear(lora_hidden, outproj_lora_B)  # (batch, seq, out_dim)
+                out = out + lora_scaling * lora_out
+                ctx.lora_hidden = lora_hidden  # Save for backward
         else:
             assert outproj_bias is None
         ctx.save_for_backward(zxbcdt, conv1d_weight, conv1d_bias,
                               out_x, A, D, dt_bias, initial_states, seq_idx, rmsnorm_weight, rstd, outproj_weight, outproj_bias)
+        ctx.outproj_lora_A = outproj_lora_A
+        ctx.outproj_lora_B = outproj_lora_B
+        ctx.lora_scaling = lora_scaling
         ctx.dt_limit = dt_limit
         ctx.return_final_states = return_final_states
         ctx.activation = activation
@@ -959,8 +977,30 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
         if outproj_weight is not None:
             doutproj_weight = torch.einsum("bso,bsd->od", dout_og, out_for_linear)
             doutproj_bias = dout_og.sum(dim=(0, 1)) if outproj_bias is not None else None
+
+            # LoRA backward
+            if ctx.outproj_lora_A is not None and ctx.outproj_lora_B is not None:
+                # Gradient w.r.t LoRA output is scaled
+                dlora_out = ctx.lora_scaling * dout_og  # (batch, seq, out_dim)
+                lora_hidden = ctx.lora_hidden  # (batch, seq, rank)
+
+                # Gradient for lora_B: dlora_out.T @ lora_hidden
+                # Shape: (out_dim, batch*seq) @ (batch*seq, rank) -> (out_dim, rank)
+                batch, seqlen = dlora_out.shape[:2]
+                dlora_out_flat = rearrange(dlora_out, "b s d -> (b s) d")
+                lora_hidden_flat = rearrange(lora_hidden, "b s r -> (b s) r")
+                doutproj_lora_B = torch.matmul(dlora_out_flat.t(), lora_hidden_flat)
+
+                # Gradient for lora_A: dlora_hidden.T @ out_for_linear
+                # dlora_hidden = dlora_out @ lora_B.T
+                dlora_hidden = F.linear(dlora_out, ctx.outproj_lora_B.t())  # (batch, seq, rank)
+                dlora_hidden_flat = rearrange(dlora_hidden, "b s r -> (b s) r")
+                out_for_linear_flat = rearrange(out_for_linear, "b s d -> (b s) d")
+                doutproj_lora_A = torch.matmul(dlora_hidden_flat.t(), out_for_linear_flat)
+            else:
+                doutproj_lora_A, doutproj_lora_B = None, None
         else:
-            doutproj_weight, doutproj_bias = None, None
+            doutproj_weight, doutproj_bias, doutproj_lora_A, doutproj_lora_B = None, None, None, None
         dxBC_given_update, dweight, dbias, *_ = causal_conv1d_bwd_function(
             rearrange(ensure_stride(xBC), "b s d -> b d s"), conv1d_weight, conv1d_bias,
             # It might be okay to not run ensure_stride on dxBC, but we're not sure. So playing safe here.
@@ -972,10 +1012,10 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
             dxBC_given.copy_(dxBC_given_update)
         else:
             dxBC_given = dxBC_given_update
-        return dzxbcdt, dweight, dbias, ddt_bias, dA, dD, None, dinitial_states, None, None, None, None, drmsnorm_weight, None, doutproj_weight, doutproj_bias, None, None, None
+        return dzxbcdt, dweight, dbias, ddt_bias, dA, dD, None, dinitial_states, None, None, None, None, drmsnorm_weight, None, doutproj_weight, doutproj_bias, None, None, None, doutproj_lora_A, doutproj_lora_B, None
 
 
-def mamba_split_conv1d_scan_combined(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states=None, seq_idx=None, dt_limit=(0.0, float("inf")), return_final_states=False, activation="silu", rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, headdim=None, ngroups=1, norm_before_gate=True):
+def mamba_split_conv1d_scan_combined(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states=None, seq_idx=None, dt_limit=(0.0, float("inf")), return_final_states=False, activation="silu", rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, outproj=None, headdim=None, ngroups=1, norm_before_gate=True):
     """
     Argument:
         zxbcdt: (batch, seqlen, 2 * dim + 2 * ngroups * dstate + nheads) where dim == nheads * headdim
@@ -987,14 +1027,56 @@ def mamba_split_conv1d_scan_combined(zxbcdt, conv1d_weight, conv1d_bias, dt_bias
         initial_states: (batch, nheads, headdim, dstate)
         seq_idx: (batch, seqlen), int32
         rmsnorm_weight: (dim,)
-        outproj_weight: (out_dim, dim)
-        outproj_bias: (out_dim,)
+        outproj_weight: (out_dim, dim) - DEPRECATED, use outproj instead
+        outproj_bias: (out_dim,) - DEPRECATED, use outproj instead
+        outproj: (nn.Module, optional) - Output projection module (enables LoRA/PEFT support)
         headdim: if D is 1D, headdim must be passed in
         norm_before_gate: if True, we do RMSNorm(x) * F.silu(z). If False, we do RMSNorm(x * F.silu(z))
     Return:
-        out: (batch, seqlen, dim)
+        out: (batch, seqlen, dim) or (out, final_states) if return_final_states=True
     """
-    return MambaSplitConv1dScanCombinedFn.apply(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states, seq_idx, dt_limit, return_final_states, activation, rmsnorm_weight, rmsnorm_eps, outproj_weight, outproj_bias, headdim, ngroups, norm_before_gate)
+    # Determine which API is being used and extract LoRA parameters if applicable
+    lora_A, lora_B, lora_scaling = None, None, 1.0
+
+    if outproj is not None:
+        # New API: extract weight/bias from module and detect LoRA adapters
+        actual_weight = outproj.weight
+        actual_bias = getattr(outproj, 'bias', None)
+
+        # Detect PEFT LoRA adapters (same logic as transformers patch)
+        if hasattr(outproj, 'lora_A') and hasattr(outproj, 'lora_B'):
+            if hasattr(outproj.lora_A, 'default'):
+                # Get LoRA weights and convert to model dtype
+                model_dtype = actual_weight.dtype
+                lora_A = outproj.lora_A.default.weight.to(dtype=model_dtype)
+                lora_B = outproj.lora_B.default.weight.to(dtype=model_dtype)
+
+                # Calculate scaling: typically alpha / rank
+                if hasattr(outproj, 'scaling') and hasattr(outproj.scaling, 'default'):
+                    lora_scaling = outproj.scaling['default']
+                elif hasattr(outproj, 'lora_alpha') and hasattr(outproj, 'r'):
+                    # Fallback: compute from alpha and rank
+                    lora_alpha = outproj.lora_alpha.get('default', outproj.lora_alpha) if isinstance(outproj.lora_alpha, dict) else outproj.lora_alpha
+                    lora_r = outproj.r.get('default', outproj.r) if isinstance(outproj.r, dict) else outproj.r
+                    lora_scaling = lora_alpha / lora_r
+
+    elif outproj_weight is not None:
+        # Old API: backwards compatibility (no LoRA support)
+        import warnings
+        warnings.warn(
+            "Passing outproj_weight/outproj_bias is deprecated. "
+            "Pass outproj=module instead to enable LoRA/PEFT support.",
+            DeprecationWarning,
+            stacklevel=2
+        )
+        actual_weight = outproj_weight
+        actual_bias = outproj_bias
+    else:
+        # No output projection
+        actual_weight = None
+        actual_bias = None
+
+    return MambaSplitConv1dScanCombinedFn.apply(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, initial_states, seq_idx, dt_limit, return_final_states, activation, rmsnorm_weight, rmsnorm_eps, actual_weight, actual_bias, headdim, ngroups, norm_before_gate, lora_A, lora_B, lora_scaling)
 
 
 def mamba_split_conv1d_scan_ref(zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, chunk_size, dt_limit=(0.0, float("inf")), activation="silu", rmsnorm_weight=None, rmsnorm_eps=1e-6, outproj_weight=None, outproj_bias=None, headdim=None, ngroups=1, norm_before_gate=True):
